@@ -151,13 +151,13 @@ class TestTextSearchIndexBasics:
         # Without output_ids
         results = index.search("python")
         if results:
-            assert "id" not in results[0]
+            assert "_id" not in results[0]
 
         # With output_ids
         results = index.search("python", output_ids=True)
         if results:
-            assert "id" in results[0]
-            assert isinstance(results[0]["id"], int)
+            assert "_id" in results[0]
+            assert isinstance(results[0]["_id"], int)
 
 
 class TestTextSearchIndexAdd:
@@ -244,7 +244,7 @@ class TestTextSearchIndexIdField:
         results = index.search("python", output_ids=True)
         assert len(results) == 1
         assert results[0]["doc_id"] == 100
-        assert results[0]["id"] == 100
+        assert results[0]["_id"] == 100
 
     def test_id_field_without_custom_ids(self, temp_db):
         """Test without custom ID field (auto-generated IDs)."""
@@ -263,9 +263,9 @@ class TestTextSearchIndexIdField:
 
         results = index.search("python", output_ids=True)
         assert len(results) == 1
-        # id should be the database row id (1 or greater)
-        assert isinstance(results[0]["id"], int)
-        assert results[0]["id"] >= 1
+        # _id should be the database row id (1 or greater)
+        assert isinstance(results[0]["_id"], int)
+        assert results[0]["_id"] >= 1
 
     def test_id_field_in_keyword_fields(self, temp_db):
         """Test that id_field is automatically added to keyword_fields."""

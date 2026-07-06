@@ -4,12 +4,12 @@ LSH (Locality-Sensitive Hashing) search strategy.
 Uses random projections for approximate nearest neighbor search.
 """
 
-import pickle
 import sqlite3
 
 import numpy as np
 
 from sqlitesearch.connection import _MAX_SQL_VARS, bulk_insert
+from sqlitesearch.serde import dumps_json, dumps_ndarray, loads_json, loads_ndarray
 
 
 class LSHStrategy:
@@ -46,16 +46,39 @@ class LSHStrategy:
         )
 
     def save_params(self, cursor: sqlite3.Cursor) -> None:
+        # Persist the projection matrix as raw float32 bytes plus the
+        # n_tables/hash_size it was built with, so a reopen can restore the
+        # exact shape without depending on the constructor args (issues #26,
+        # #28) -- reopening with different n_tables/hash_size adopts the
+        # persisted values instead of mis-reshaping and silently returning [].
         cursor.execute(
             "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
-            ("random_vectors", pickle.dumps(self._random_vectors)),
+            ("random_vectors", dumps_ndarray(self._random_vectors)),
+        )
+        cursor.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+            ("lsh_n_tables", dumps_json(self.n_tables)),
+        )
+        cursor.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+            ("lsh_hash_size", dumps_json(self.hash_size)),
         )
 
     def load_params(self, cursor: sqlite3.Cursor) -> bool:
         cursor.execute("SELECT value FROM metadata WHERE key = 'random_vectors'")
         row = cursor.fetchone()
         if row:
-            self._random_vectors = pickle.loads(row["value"])
+            self._random_vectors = loads_ndarray(row["value"])
+            # Adopt the persisted hyperparameters (issue #28): the projections
+            # were built with these, not whatever the constructor passed.
+            cursor.execute("SELECT value FROM metadata WHERE key = 'lsh_n_tables'")
+            nt = cursor.fetchone()
+            if nt:
+                self.n_tables = loads_json(nt["value"])
+            cursor.execute("SELECT value FROM metadata WHERE key = 'lsh_hash_size'")
+            hs = cursor.fetchone()
+            if hs:
+                self.hash_size = loads_json(hs["value"])
             self._dimension = self._random_vectors.shape[2]
             self._random_vectors_flat = self._random_vectors.reshape(
                 self.n_tables * self.hash_size, self._dimension
@@ -71,9 +94,28 @@ class LSHStrategy:
     def build_index(self, cursor: sqlite3.Cursor, vectors: np.ndarray, doc_ids: list[int]) -> None:
         self._insert_lsh_buckets(cursor, vectors, doc_ids)
 
-    def add_to_index(self, cursor: sqlite3.Cursor, vectors: np.ndarray, doc_ids: list[int]) -> None:
-        # Same as build_index for LSH
+    def add_to_index(
+        self,
+        cursor: sqlite3.Cursor,
+        vectors: np.ndarray,
+        doc_ids: list[int],
+        *,
+        existing_ids: set[int] | None = None,
+    ) -> None:
+        # Re-adding a vector for an existing id used to raise IntegrityError on
+        # the (table_id, hash_key, doc_id) primary key, or leave stale buckets
+        # for a changed vector (issue #21). Drop the old buckets first.
+        if existing_ids:
+            self._delete_buckets(cursor, existing_ids)
         self._insert_lsh_buckets(cursor, vectors, doc_ids)
+
+    def _delete_buckets(self, cursor: sqlite3.Cursor, doc_ids) -> None:
+        max_vars = getattr(self, "_max_vars", _MAX_SQL_VARS)
+        ids = list(doc_ids)
+        for i in range(0, len(ids), max_vars):
+            chunk = ids[i : i + max_vars]
+            ph = ",".join(["?"] * len(chunk))
+            cursor.execute(f"DELETE FROM lsh_buckets WHERE doc_id IN ({ph})", chunk)
 
     def _insert_lsh_buckets(
         self, cursor: sqlite3.Cursor, vectors: np.ndarray, doc_ids: list[int]

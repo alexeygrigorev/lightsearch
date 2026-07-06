@@ -10,11 +10,12 @@ NN-descent refinement pass improves graph quality by checking 2-hop neighbors.
 import heapq
 import math
 import os
-import pickle
 import sqlite3
 import tempfile
 
 import numpy as np
+
+from sqlitesearch.serde import dumps_json, dumps_ndarray, loads_json, loads_ndarray
 
 try:
     from sqlitesearch.vector._hnsw_numba import beam_search_0 as _beam_search_0_njit
@@ -87,6 +88,12 @@ class HNSWStrategy:
         # evict anonymous RAM). None until a memmap is opened.
         self._vec_mmap_path: str | None = None
 
+        # Write generation (issue #22): the on-disk generation this in-memory
+        # graph was loaded/built at. ``save_params`` reads the persisted value
+        # before writing and refuses if another writer advanced it, so a stale
+        # second writer can't silently overwrite the first's vectors.
+        self._loaded_generation: int = 0
+
     @property
     def use_sqlite_rerank(self) -> bool:
         # ``index.py`` drops ``_cached_vectors`` when this is True, so tying it to
@@ -115,22 +122,52 @@ class HNSWStrategy:
         """)
 
     def save_params(self, cursor: sqlite3.Cursor) -> None:
+        # Concurrent-writer guard (issue #22): if the on-disk generation has
+        # advanced past the one this in-memory graph was loaded/built at, another
+        # writer committed since we read the graph -- refuse to overwrite it.
+        persisted_gen = self._read_generation(cursor)
+        if persisted_gen is not None and persisted_gen > self._loaded_generation:
+            raise RuntimeError(
+                "HNSW index was modified by another writer since it was loaded "
+                f"(disk generation {persisted_gen} > loaded {self._loaded_generation}); "
+                "reopen the index before adding more vectors, or keep a single "
+                "writer per file."
+            )
+        new_gen = max(self._loaded_generation, persisted_gen or 0) + 1
+        self._loaded_generation = new_gen
+
+        node_layers_json = {str(k): v for k, v in self._node_layers.items()}
+        doc_ids = np.asarray(self._doc_ids, dtype=np.int64) if self._doc_ids else np.empty(0, dtype=np.int64)
         for key, value in [
-            ("hnsw_entry_point", self._entry_point),
-            ("hnsw_max_layer", self._max_layer),
-            ("hnsw_m", self.m),
-            ("hnsw_ef_construction", self.ef_construction),
-            ("hnsw_node_layers", self._node_layers),
-            ("hnsw_n_nodes", self._n_nodes),
+            ("hnsw_entry_point", dumps_json(self._entry_point)),
+            ("hnsw_max_layer", dumps_json(self._max_layer)),
+            ("hnsw_m", dumps_json(self.m)),
+            ("hnsw_ef_construction", dumps_json(self.ef_construction)),
+            ("hnsw_node_layers", dumps_json(node_layers_json)),
+            ("hnsw_n_nodes", dumps_json(self._n_nodes)),
+            ("hnsw_doc_ids", dumps_ndarray(doc_ids)),
+            ("hnsw_generation", dumps_json(new_gen)),
         ]:
             cursor.execute(
                 "INSERT OR REPLACE INTO hnsw_meta (key, value) VALUES (?, ?)",
-                (key, pickle.dumps(value)),
+                (key, value),
             )
+
+    @staticmethod
+    def _read_generation(cursor: sqlite3.Cursor) -> int | None:
+        cursor.execute("SELECT value FROM hnsw_meta WHERE key = 'hnsw_generation'")
+        row = cursor.fetchone()
+        if not row:
+            return None
+        try:
+            return loads_json(row["value"])
+        except ValueError:
+            return None
 
     _PARAM_KEYS = frozenset({
         "hnsw_entry_point", "hnsw_max_layer", "hnsw_m",
         "hnsw_ef_construction", "hnsw_node_layers", "hnsw_n_nodes",
+        "hnsw_doc_ids",
     })
 
     def load_params(self, cursor: sqlite3.Cursor) -> bool:
@@ -139,18 +176,27 @@ class HNSWStrategy:
         if not rows:
             return False
 
-        meta = {
-            row["key"]: pickle.loads(row["value"])
-            for row in rows if row["key"] in self._PARAM_KEYS
-        }
-        self._entry_point = meta.get("hnsw_entry_point")
-        self._max_layer = meta.get("hnsw_max_layer", 0)
-        self.m = meta.get("hnsw_m", self.m)
-        self.ef_construction = meta.get("hnsw_ef_construction", self.ef_construction)
-        self._node_layers = meta.get("hnsw_node_layers", {})
-        self._n_nodes = meta.get("hnsw_n_nodes", 0)
+        meta = {row["key"]: row["value"] for row in rows}
+        self._entry_point = loads_json(meta.get("hnsw_entry_point")) if "hnsw_entry_point" in meta else None
+        self._max_layer = loads_json(meta["hnsw_max_layer"]) if "hnsw_max_layer" in meta else 0
+        if "hnsw_m" in meta:
+            self.m = loads_json(meta["hnsw_m"])
+        if "hnsw_ef_construction" in meta:
+            self.ef_construction = loads_json(meta["hnsw_ef_construction"])
+        node_layers_json = loads_json(meta["hnsw_node_layers"]) if "hnsw_node_layers" in meta else {}
+        self._node_layers = {int(k): v for k, v in node_layers_json.items()}
+        self._n_nodes = loads_json(meta["hnsw_n_nodes"]) if "hnsw_n_nodes" in meta else 0
+        # Persisted build-order doc_id list (issue #20): node ``i`` resolves to
+        # ``_doc_ids[i]``. Restored here so reload does not depend on ORDER BY id
+        # matching the original fit order.
+        if "hnsw_doc_ids" in meta:
+            arr = loads_ndarray(meta["hnsw_doc_ids"])
+            self._doc_ids = arr.tolist()
+            self._id_to_idx = {did: i for i, did in enumerate(self._doc_ids)}
         self._ml = 1.0 / math.log(self.m) if self.m > 1 else 1.0
         self.m_max0 = self.m * 2
+        # Record the generation this graph was loaded at (issue #22).
+        self._loaded_generation = self._read_generation(cursor) or 0
         return True
 
     def set_dimension(self, dimension: int) -> None:
@@ -213,8 +259,25 @@ class HNSWStrategy:
         self._save_graph(cursor, doc_ids)
         self.save_params(cursor)
 
-    def add_to_index(self, cursor: sqlite3.Cursor, vectors: np.ndarray, doc_ids: list[int]) -> None:
-        """Incrementally add nodes to HNSW graph."""
+    def add_to_index(
+        self,
+        cursor: sqlite3.Cursor,
+        vectors: np.ndarray,
+        doc_ids: list[int],
+        *,
+        existing_ids: set[int] | None = None,
+    ) -> None:
+        """Incrementally add nodes to HNSW graph.
+
+        ``existing_ids`` are doc ids already present as vector nodes (an upsert
+        by ``id_field``): they are treated as updates, with the nav vector
+        replaced in place at the existing node index rather than appending a new
+        node. Appending a duplicate node would leave the graph with more nodes
+        than vector rows and brick every search after a cold reopen (issue #21).
+        Edges are left in place (pointing at the old neighbours); the exact
+        rerank uses the real vector from ``docs.vector_hash``, so results stay
+        correct, and a reload reconstructs the nav vector from the upserted row.
+        """
         if self._entry_point is None:
             self.build_index(cursor, vectors, doc_ids)
             return
@@ -230,30 +293,52 @@ class HNSWStrategy:
         if self._vectors is None and self._n_nodes:
             self._load_vectors_from_docs(cursor)
 
+        existing_ids = existing_ids or set()
         normed_new = self._normalize(vectors)
-        if self._vectors is not None:
-            self._vectors = np.vstack([self._vectors, normed_new])
-        else:
-            self._vectors = normed_new
-            self._doc_ids = []
-            self._id_to_idx = {}
 
-        offset = self._n_nodes
+        # Split updates from true appends so node count stays == vector count.
+        update_pairs: list[tuple[int, np.ndarray]] = []  # (node idx, vector)
+        append_mask = []
         for i, did in enumerate(doc_ids):
-            self._doc_ids.append(did)
-            self._id_to_idx[did] = offset + i
+            node_idx = self._id_to_idx.get(did) if self._id_to_idx is not None else None
+            if did in existing_ids and node_idx is not None:
+                update_pairs.append((node_idx, normed_new[i]))
+                append_mask.append(False)
+            else:
+                append_mask.append(True)
 
-        # Ensure capacity for new nodes
-        new_total = offset + len(doc_ids)
-        self._ensure_capacity(new_total)
+        # Apply updates in place (nav vectors only; edges unchanged).
+        if self._vectors is not None:
+            for node_idx, vec in update_pairs:
+                self._vectors[node_idx] = vec
 
-        rng = np.random.default_rng(self._seed)
-        vecs = self._vectors
+        append_vecs = normed_new[append_mask]
+        append_doc_ids = [did for did, keep in zip(doc_ids, append_mask) if keep]
 
-        for i in range(len(doc_ids)):
-            idx = offset + i
-            self._n_nodes += 1
-            self._insert_node(idx, rng, vecs)
+        if len(append_vecs):
+            if self._vectors is not None:
+                self._vectors = np.vstack([self._vectors, append_vecs])
+            else:
+                self._vectors = append_vecs.copy()
+                self._doc_ids = []
+                self._id_to_idx = {}
+
+            offset = self._n_nodes
+            for did in append_doc_ids:
+                self._doc_ids.append(did)
+                self._id_to_idx[did] = offset
+                offset += 1
+
+            new_total = self._n_nodes + len(append_doc_ids)
+            self._ensure_capacity(new_total)
+
+            rng = np.random.default_rng(self._seed)
+            vecs = self._vectors
+
+            for i in range(len(append_doc_ids)):
+                idx = self._n_nodes
+                self._n_nodes += 1
+                self._insert_node(idx, rng, vecs)
 
         self._save_graph(cursor, self._doc_ids)
         self.save_params(cursor)
@@ -350,23 +435,34 @@ class HNSWStrategy:
         before the first search. They are written straight into a memmap so the
         cold path lands in the same file-backed, evictable state as a spilled
         in-process build.
+
+        Rows are laid out in the graph's *build order* (``self._doc_ids``,
+        persisted, issue #20), not ``ORDER BY id``: the graph's node ``i`` must
+        resolve to ``_doc_ids[i]``'s vector, and the two orders only coincide for
+        a plain ascending fit.
         """
         cursor.execute(
-            "SELECT id, vector_hash FROM docs WHERE vector_hash IS NOT NULL ORDER BY id"
+            "SELECT id, vector_hash FROM docs WHERE vector_hash IS NOT NULL"
         )
         rows = cursor.fetchall()
         if not rows:
             return
-        self._doc_ids = [row["id"] for row in rows]
-        self._id_to_idx = {did: i for i, did in enumerate(self._doc_ids)}
-        blobs = [row["vector_hash"] for row in rows]
-        dim = len(blobs[0]) // 4  # float32
-        self._vectors = self._open_vec_mmap((len(blobs), dim))
+        blob_by_id = {row["id"]: row["vector_hash"] for row in rows}
+        # Use the persisted build order if available; fall back to id order for
+        # an index written before hnsw_doc_ids was persisted.
+        if self._doc_ids and all(did in blob_by_id for did in self._doc_ids):
+            order = self._doc_ids
+        else:
+            order = sorted(blob_by_id)
+            self._doc_ids = list(order)
+        self._id_to_idx = {did: i for i, did in enumerate(order)}
+        dim = len(blob_by_id[order[0]]) // 4  # float32
+        self._vectors = self._open_vec_mmap((len(order), dim))
         chunk_size = 8192
-        for start in range(0, len(blobs), chunk_size):
+        for start in range(0, len(order), chunk_size):
+            chunk_ids = order[start : start + chunk_size]
             block = np.stack([
-                np.frombuffer(b, dtype=np.float32)
-                for b in blobs[start : start + chunk_size]
+                np.frombuffer(blob_by_id[did], dtype=np.float32) for did in chunk_ids
             ])
             self._vectors[start : start + len(block)] = self._normalize(block)
         self._vectors.flush()
@@ -1099,14 +1195,20 @@ class HNSWStrategy:
     def _save_graph(self, cursor: sqlite3.Cursor, doc_ids: list[int]) -> None:
         """Save graph as BLOBs in hnsw_meta for fast serialization."""
         n = self._n_nodes
-        # Layer 0: save numpy arrays as raw bytes
+        # Layer 0: save numpy arrays as raw bytes (no pickle); the scalar width
+        # and the dict-based upper layers go through JSON (issue #26).
         adj_data = self._adj[:n].tobytes()
         count_data = self._adj_count[:n].tobytes()
+        # Upper layers use int keys; JSON requires string keys, so coerce.
+        upper_json = {
+            str(layer): {str(k): v for k, v in nodes.items()}
+            for layer, nodes in self._upper.items()
+        }
         for key, value in [
             ("hnsw_adj", adj_data),
             ("hnsw_adj_count", count_data),
-            ("hnsw_adj_width", pickle.dumps(self._adj.shape[1])),
-            ("hnsw_upper", pickle.dumps(self._upper)),
+            ("hnsw_adj_width", dumps_json(self._adj.shape[1])),
+            ("hnsw_upper", dumps_json(upper_json)),
         ]:
             cursor.execute(
                 "INSERT OR REPLACE INTO hnsw_meta (key, value) VALUES (?, ?)",
@@ -1125,11 +1227,15 @@ class HNSWStrategy:
             return
 
         n = self._n_nodes
-        adj_width = pickle.loads(meta["hnsw_adj_width"])
+        adj_width = loads_json(meta["hnsw_adj_width"])
         self._adj = np.frombuffer(meta["hnsw_adj"], dtype=np.int32).reshape(n, adj_width).copy()
         self._adj_count = np.frombuffer(meta["hnsw_adj_count"], dtype=np.int32).copy()
         self._capacity = n
-        self._upper = pickle.loads(meta["hnsw_upper"])
+        upper_json = loads_json(meta["hnsw_upper"])
+        self._upper = {
+            int(layer): {int(k): v for k, v in nodes.items()}
+            for layer, nodes in upper_json.items()
+        }
 
         # Rebuild node_layers from graph structure
         for i in range(n):

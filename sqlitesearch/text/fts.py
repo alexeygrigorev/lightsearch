@@ -19,7 +19,9 @@ from sqlitesearch.connection import (
     fetch_ids_by_key,
     is_remote_url,
     max_sql_vars,
+    normalize_id_value,
 )
+from sqlitesearch.serde import META_FORMAT_VERSION, dumps_json, loads_json
 from sqlitesearch.operators import OPERATORS, is_range_filter
 from sqlitesearch.tokenizer import Tokenizer
 
@@ -97,22 +99,33 @@ class TextSearchIndex:
         self.stemming = stemming
         self.tokenizer = tokenizer if tokenizer is not None else Tokenizer(stop_words="english")
         self._local = threading.local()
+        # Registry of every connection opened (across threads) so close() can
+        # release worker-thread connections too (issue #29).
+        self._all_conns: set[Any] = set()
+        self._conn_lock = threading.Lock()
+        self._write_lock = threading.RLock()
 
-        # Add id_field to keyword_fields if provided and not already there
-        if self.id_field and self.id_field not in self.keyword_fields:
+        # Add id_field to keyword_fields if provided and not already there. Skip
+        # the built-in "id" rowid column: it's already the PK, so adding a TEXT
+        # column named "id" would clash with it ("duplicate column name").
+        if self.id_field and self.id_field != "id" and self.id_field not in self.keyword_fields:
             self.keyword_fields.append(self.id_field)
 
         self._init_db()
+        self._validate_schema_compat()
 
     def _get_conn(self) -> sqlite3.Connection:
         """Get thread-local database connection."""
         if not hasattr(self._local, "conn"):
-            self._local.conn = connect(
+            conn = connect(
                 self.db_path,
                 backend=self.backend,
                 auth_token=self.auth_token,
                 replica_path=self.replica_path,
             )
+            self._local.conn = conn
+            with self._conn_lock:
+                self._all_conns.add(conn)
         return self._local.conn
 
     def _init_db(self) -> None:
@@ -147,6 +160,16 @@ class TextSearchIndex:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 doc_json TEXT NOT NULL,
                 vector_hash BLOB{keyword_sql}{numeric_sql}{date_sql}
+            )
+        """)
+
+        # Shared metadata table (created by VectorSearchIndex too; IF NOT EXISTS
+        # makes it safe to open either side first). Text stores its reopen
+        # schema record under "schema:text" here (issue #28).
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS metadata (
+                key TEXT PRIMARY KEY,
+                value BLOB
             )
         """)
 
@@ -189,12 +212,81 @@ class TextSearchIndex:
         conn.commit()
 
     def count(self) -> int:
-        """Return the number of documents in the index."""
+        """Return the number of *text* documents in the index.
+
+        Counts the FTS table, not ``docs``, so a shared/hybrid file (issue #2)
+        reports only the text rows rather than the union with vector-only rows
+        (issue #29).
+        """
         conn = self._get_conn()
         cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*) as count FROM docs")
+        cursor.execute("SELECT COUNT(*) as count FROM docs_fts")
         row = cursor.fetchone()
         return row["count"]
+
+    # --- Schema persistence / reopen validation (issue #28) ---
+
+    _SCHEMA_KEY = "schema:text"
+
+    def _schema_record(self) -> dict[str, Any]:
+        return {
+            "kind": "text",
+            "text_fields": list(self.text_fields),
+            "keyword_fields": list(self.keyword_fields),
+            "numeric_fields": list(self.numeric_fields),
+            "date_fields": list(self.date_fields),
+            "id_field": self.id_field,
+            "stemming": self.stemming,
+            "format_version": META_FORMAT_VERSION,
+        }
+
+    def _read_persisted_schema(self) -> dict[str, Any] | None:
+        try:
+            cursor = self._get_conn().cursor()
+            cursor.execute("SELECT value FROM metadata WHERE key = ?", (self._SCHEMA_KEY,))
+            row = cursor.fetchone()
+        except Exception:
+            # metadata may be unreadable on a libsql embedded replica whose local
+            # snapshot hasn't pulled the table yet: writes forward to the primary
+            # but reads serve the pre-sync local copy, so the table looks missing.
+            # Treat any read failure as "no persisted schema" so reopen/validation
+            # is a no-op rather than a hard error at construction (issue #28).
+            return None
+        if not row:
+            return None
+        try:
+            rec = loads_json(row["value"])
+        except ValueError:
+            return None
+        return rec if isinstance(rec, dict) else None
+
+    def _write_schema(self, cursor: sqlite3.Cursor) -> None:
+        cursor.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+            (self._SCHEMA_KEY, dumps_json(self._schema_record())),
+        )
+
+    def _validate_schema_compat(self) -> None:
+        """On reopen, refuse constructor args incompatible with the on-disk index.
+
+        The FTS table keeps whatever tokenizer it was created with, so a
+        ``stemming`` mismatch used to be silently ignored (queries tokenized with
+        the old setting), and field drift led to ``no such column`` on the next
+        fit (issue #28).
+        """
+        rec = self._read_persisted_schema()
+        if not rec:
+            return  # fresh file; schema is written on first fit
+        want = self._schema_record()
+        for key in ("text_fields", "keyword_fields", "numeric_fields", "date_fields", "id_field", "stemming"):
+            if rec.get(key) != want[key]:
+                raise ValueError(
+                    f"Cannot reopen text index: constructor {key!r}={want[key]!r} "
+                    f"does not match the persisted index ({rec.get(key)!r}). The "
+                    "index was built with different settings; clear() and re-fit, "
+                    "or reopen with the original constructor arguments."
+                )
+
 
     def _is_empty(self) -> bool:
         """Check whether this index has any *text* entries.
@@ -249,72 +341,104 @@ class TextSearchIndex:
         if not docs:
             return self
 
-        conn = self._get_conn()
-        cursor = conn.cursor()
-
-        # Build column lists including keyword, numeric, and date fields
-        filter_cols = (
-            [f'"{field}"' for field in self.keyword_fields]
-            + [f'"{field}"' for field in self.numeric_fields]
-            + [f'"{field}"' for field in self.date_fields]
-        )
-        all_cols = ["doc_json"] + filter_cols
-        fts_cols = ["docid"] + [f'"{field}"' for field in self.text_fields]
-
-        # Prepare all rows
-        doc_rows = []
-        fts_text_per_doc = []
-
-        for doc in docs:
-            # Convert date/datetime objects to ISO format for JSON serialization
-            doc_for_json = {}
-            for key, value in doc.items():
-                if isinstance(value, (date, datetime)):
-                    doc_for_json[key] = value.isoformat()
-                else:
-                    doc_for_json[key] = value
-            doc_json = json.dumps(doc_for_json)
-
-            keyword_vals = [doc.get(field) for field in self.keyword_fields]
-            numeric_vals = [doc.get(field) for field in self.numeric_fields]
-
-            date_vals = []
-            for field in self.date_fields:
-                value = doc.get(field)
-                if isinstance(value, (date, datetime)):
-                    date_vals.append(value.isoformat())
-                else:
-                    date_vals.append(value)
-
-            doc_rows.append([doc_json] + keyword_vals + numeric_vals + date_vals)
-            fts_text_per_doc.append([str(doc.get(field, "")) for field in self.text_fields])
-
-        # Insert into the docs table. bulk_insert collapses each chunk of rows
-        # into one multi-row INSERT, which matters for the libsql/Turso backend
-        # where every statement is a network round-trip (issue #3).
+        # Validate id_field presence up front (issue #23): a doc missing the id
+        # field used to insert a NULL-id row then KeyError, leaving the already-
+        # upserted docs in an open transaction for the next commit to pick up.
         if self.id_field and self.id_field != "id":
-            # Shared/hybrid file (#2): upsert by the user id so we reuse the
-            # rows a VectorSearchIndex may already have written (and don't
-            # duplicate on re-fit). Don't touch vector_hash.
-            id_col = f'"{self.id_field}"'
-            bulk_upsert(cursor, "docs", all_cols, doc_rows, id_col, all_cols, max_vars=self._max_vars)
-            key_vals = [doc.get(self.id_field) for doc in docs]
-            id_map = fetch_ids_by_key(cursor, "docs", id_col, key_vals, max_vars=self._max_vars)
-            doc_ids = [id_map[str(v)] for v in key_vals]
-            # Drop any stale FTS rows for these ids so a re-fit doesn't duplicate.
-            for i in range(0, len(doc_ids), self._max_vars):
-                chunk = doc_ids[i : i + self._max_vars]
-                ph = ",".join(["?"] * len(chunk))
-                cursor.execute(f"DELETE FROM docs_fts WHERE docid IN ({ph})", chunk)
-        else:
-            doc_ids = bulk_insert_returning_ids(cursor, "docs", all_cols, doc_rows, max_vars=self._max_vars)
+            missing = [i for i, d in enumerate(docs) if d.get(self.id_field) is None]
+            if missing:
+                raise ValueError(
+                    f"document(s) at index {missing[:5]} are missing the id_field "
+                    f"{self.id_field!r}; cannot index."
+                )
 
-        # Batch insert into FTS5 table, keyed by the ids just assigned.
-        fts_rows = [[doc_ids[i]] + fts_text for i, fts_text in enumerate(fts_text_per_doc)]
-        bulk_insert(cursor, "docs_fts", fts_cols, fts_rows, max_vars=self._max_vars)
+        with self._write_lock:
+            conn = self._get_conn()
+            cursor = conn.cursor()
 
-        conn.commit()
-        return self
+            # Build column lists including keyword, numeric, and date fields
+            filter_cols = (
+                [f'"{field}"' for field in self.keyword_fields]
+                + [f'"{field}"' for field in self.numeric_fields]
+                + [f'"{field}"' for field in self.date_fields]
+            )
+            all_cols = ["doc_json"] + filter_cols
+            fts_cols = ["docid"] + [f'"{field}"' for field in self.text_fields]
+
+            # Prepare all rows
+            doc_rows = []
+            fts_text_per_doc = []
+
+            for doc in docs:
+                # Convert date/datetime objects to ISO format for JSON serialization
+                doc_for_json = {}
+                for key, value in doc.items():
+                    if isinstance(value, (date, datetime)):
+                        doc_for_json[key] = value.isoformat()
+                    else:
+                        doc_for_json[key] = value
+                doc_json = json.dumps(doc_for_json)
+
+                keyword_vals = [doc.get(field) for field in self.keyword_fields]
+                # Canonicalise the id column value (issue #29): under TEXT
+                # affinity an int 1 and a float 1.0 would otherwise store as
+                # "1" vs "1.0" -- two rows for one logical id, so a re-fit or
+                # upsert duplicates instead of updating. Storing the canonical
+                # form keeps them merged.
+                if self.id_field and self.id_field in self.keyword_fields:
+                    idx = self.keyword_fields.index(self.id_field)
+                    if keyword_vals[idx] is not None:
+                        keyword_vals[idx] = normalize_id_value(keyword_vals[idx])
+                numeric_vals = [doc.get(field) for field in self.numeric_fields]
+
+                date_vals = []
+                for field in self.date_fields:
+                    value = doc.get(field)
+                    if isinstance(value, (date, datetime)):
+                        date_vals.append(value.isoformat())
+                    else:
+                        date_vals.append(value)
+
+                doc_rows.append([doc_json] + keyword_vals + numeric_vals + date_vals)
+                fts_text_per_doc.append([str(doc.get(field, "")) for field in self.text_fields])
+
+            try:
+                # Insert into the docs table. bulk_insert collapses each chunk of
+                # rows into one multi-row INSERT, which matters for the
+                # libsql/Turso backend where every statement is a network
+                # round-trip (issue #3).
+                if self.id_field and self.id_field != "id":
+                    # Shared/hybrid file (#2): upsert by the user id so we reuse
+                    # the rows a VectorSearchIndex may already have written (and
+                    # don't duplicate on re-fit). Don't touch vector_hash.
+                    id_col = f'"{self.id_field}"'
+                    bulk_upsert(cursor, "docs", all_cols, doc_rows, id_col, all_cols, max_vars=self._max_vars)
+                    key_vals = [doc.get(self.id_field) for doc in docs]
+                    id_map = fetch_ids_by_key(cursor, "docs", id_col, key_vals, max_vars=self._max_vars)
+                    doc_ids = [id_map[normalize_id_value(v)] for v in key_vals]
+                    # Drop any stale FTS rows for these ids so a re-fit/update
+                    # doesn't duplicate.
+                    for i in range(0, len(doc_ids), self._max_vars):
+                        chunk = doc_ids[i : i + self._max_vars]
+                        ph = ",".join(["?"] * len(chunk))
+                        cursor.execute(f"DELETE FROM docs_fts WHERE docid IN ({ph})", chunk)
+                else:
+                    doc_ids = bulk_insert_returning_ids(cursor, "docs", all_cols, doc_rows, max_vars=self._max_vars)
+
+                # Batch insert into FTS5 table, keyed by the ids just assigned.
+                fts_rows = [[doc_ids[i]] + fts_text for i, fts_text in enumerate(fts_text_per_doc)]
+                bulk_insert(cursor, "docs_fts", fts_cols, fts_rows, max_vars=self._max_vars)
+
+                # Persist the reopen schema on first population (issue #28).
+                self._write_schema(cursor)
+            except Exception:
+                # Roll back partial writes so a failed ingest leaves nothing
+                # behind for a later commit (issue #23).
+                conn.rollback()
+                raise
+
+            conn.commit()
+            return self
 
     def clear(self) -> "TextSearchIndex":
         """
@@ -325,11 +449,18 @@ class TextSearchIndex:
         """
         conn = self._get_conn()
         cursor = conn.cursor()
+        with self._write_lock:
+            # Scope deletes to the text side so a shared/hybrid file's vector
+            # index survives (issue #19). Clear all FTS content, then drop only
+            # docs rows that have no vector (text-only); shared rows keep their
+            # row + vector for the vector index.
+            cursor.execute("DELETE FROM docs_fts")
+            cursor.execute("DELETE FROM docs WHERE vector_hash IS NULL")
+            # Drop the text schema record so the file can be re-fitted with new
+            # text settings; leave any vector schema record intact.
+            cursor.execute("DELETE FROM metadata WHERE key = ?", (self._SCHEMA_KEY,))
 
-        cursor.execute("DELETE FROM docs")
-        cursor.execute("DELETE FROM docs_fts")
-
-        conn.commit()
+            conn.commit()
         return self
 
     def search(
@@ -354,7 +485,8 @@ class TextSearchIndex:
                 - Any field: {"field": None} for null/missing values
             boost_dict: Dictionary of boost scores for text fields.
             num_results: Maximum number of results to return.
-            output_ids: If True, adds an 'id' field with the document ID.
+            output_ids: If True, adds an '_id' field with the document id
+                (the ``id_field`` value, or the internal row id).
 
         Returns:
             List of documents matching the search criteria, ranked by relevance.
@@ -377,6 +509,15 @@ class TextSearchIndex:
         if not fts_query or not fts_query.strip():
             return []
 
+        # Per-column BM25 weights (issue #25): the first column is the rowid echo
+        # ``docid`` (weight 0, not real content), the rest are text_fields in
+        # table order, weighted by boost_dict (default 1.0). Passing these to
+        # ``bm25()`` is the only way a non-zero boost actually affects ranking;
+        # before this the query was scored with plain unweighted bm25().
+        weight_params = [0.0] + [float(boost_dict.get(f, 1.0)) for f in self.text_fields]
+        weight_placeholders = ", ".join(["?"] * len(weight_params))
+        bm25_expr = f"bm25(docs_fts, {weight_placeholders})"
+
         # Build WHERE clause for filters (keyword, numeric, date)
         where_clauses = []
         where_params = []
@@ -393,10 +534,20 @@ class TextSearchIndex:
                         # Empty list matches nothing.
                         where_clauses.append("0")
                     else:
+                        # Canonicalise id_field values so an int/float mix still
+                        # matches the canonical form stored at insert (issue #29).
+                        if field == self.id_field:
+                            values = [
+                                normalize_id_value(v) if v is not None else v for v in values
+                            ]
                         placeholders = ", ".join("?" for _ in values)
                         where_clauses.append(f'd."{field}" IN ({placeholders})')
                         where_params.extend(values)
                 else:
+                    # The id column stores the canonical form (issue #29); a
+                    # value inserted as 1.0 must match a filter given as int 1.
+                    if field == self.id_field:
+                        value = normalize_id_value(value)
                     where_clauses.append(f'd."{field}" = ?')
                     where_params.append(value)
 
@@ -415,27 +566,31 @@ class TextSearchIndex:
         where_sql = " AND " + " AND ".join(where_clauses) if where_clauses else ""
 
         if where_clauses:
-            # With filters: need to join before limiting
+            # With filters: need to join before limiting. Params bind in SQL
+            # text order: bm25 weights (SELECT), then the MATCH term (WHERE),
+            # then filter params, then the LIMIT.
             search_query = f"""
                 SELECT
                     f.docid,
                     d.doc_json,
-                    bm25(docs_fts) AS score
+                    {bm25_expr} AS score
                 FROM docs_fts f
                 JOIN docs d ON f.docid = d.id
                 WHERE docs_fts MATCH ?{where_sql}
                 ORDER BY score
                 LIMIT ?
             """
-            cursor.execute(search_query, [fts_query] + where_params + [num_results])
+            cursor.execute(
+                search_query, weight_params + [fts_query] + where_params + [num_results]
+            )
         else:
-            # No filters: rank in FTS5 first, then join only top results
-            search_query = """
+            # No filters: rank in FTS5 first, then join only top results.
+            search_query = f"""
                 SELECT
                     top.docid,
                     d.doc_json
                 FROM (
-                    SELECT docid, bm25(docs_fts) AS score
+                    SELECT docid, {bm25_expr} AS score
                     FROM docs_fts
                     WHERE docs_fts MATCH ?
                     ORDER BY score
@@ -444,7 +599,7 @@ class TextSearchIndex:
                 JOIN docs d ON top.docid = d.id
                 ORDER BY top.score
             """
-            cursor.execute(search_query, [fts_query, num_results])
+            cursor.execute(search_query, weight_params + [fts_query, num_results])
 
         rows = cursor.fetchall()
 
@@ -454,15 +609,14 @@ class TextSearchIndex:
             # Convert ISO date strings back to date/datetime objects
             doc = self._convert_dates(doc)
             if output_ids:
-                # Use id_field value if available, otherwise use database id
+                # Consistent with VectorSearchIndex: emit the id under "_id"
+                # (namespaced, so it never clobbers a user's "id" field) and
+                # preserve the original type rather than int-casting (issue #29).
                 if self.id_field:
-                    doc_id = doc.get(self.id_field)
-                    # Try to convert to int if possible
-                    if doc_id is not None and str(doc_id).isdigit():
-                        doc_id = int(doc_id)
+                    result_id = doc.get(self.id_field, row["docid"])
                 else:
-                    doc_id = row["docid"]
-                doc["id"] = doc_id
+                    result_id = row["docid"]
+                doc["_id"] = result_id
             results.append(doc)
 
         return results
@@ -609,30 +763,51 @@ class TextSearchIndex:
         Extract search terms from a query string using the configured tokenizer.
 
         Uses self.tokenizer to split text, remove stop words, and optionally stem.
-        Falls back to raw terms if all tokens are filtered out.
+        Falls back to raw terms if all tokens are filtered out. Every fallback
+        term is FTS5-escaped so a punctuation-only query (e.g. ``"???"``) becomes
+        a safe phrase token instead of raising ``fts5: syntax error`` (issue #24).
         """
         tokens = [t for t in self.tokenizer.tokenize(query) if t]
         if tokens:
             return tokens
-        # Fallback: if all terms were stop words or empty, use raw terms
+        # Fallback: if all terms were stop words or empty, use raw word matches.
         import re
 
         raw = re.findall(r"\w+", query.lower())
-        return raw if raw else [query]
+        if raw:
+            return [self._escape_fts_query(t) for t in raw]
+        # No usable terms at all (punctuation/symbols only). Phrase-quote the
+        # raw query so MATCH gets a valid token and returns [] gracefully rather
+        # than raising (issue #24). Empty/whitespace queries never reach here --
+        # search() short-circuits them.
+        return [self._escape_fts_query(query)]
 
     def _escape_fts_query(self, query: str) -> str:
         """
-        Escape special FTS5 characters in a query.
+        Escape a term into an FTS5 phrase token safe to put in a MATCH expression.
 
-        FTS5 special characters: " ( ) [ ] * & | - +
+        FTS5 special characters are literal inside a double-quoted phrase, with
+        ``"`` itself escaped by doubling. ``"???"`` therefore parses as a (token-
+        less) phrase and matches nothing instead of raising a syntax error.
         """
         escaped = query.replace('"', '""')
         return f'"{escaped}"'
 
     def close(self) -> None:
-        """Close the database connection."""
+        """Close the database connections.
+
+        Connections are thread-local, so this closes every connection the index
+        has opened across all threads (issue #29), not just the calling thread's.
+        """
+        with self._conn_lock:
+            conns = list(self._all_conns)
+            self._all_conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
         if hasattr(self._local, "conn"):
-            self._local.conn.close()
             delattr(self._local, "conn")
 
     def __enter__(self) -> "TextSearchIndex":

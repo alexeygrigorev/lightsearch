@@ -6,7 +6,6 @@ search, followed by exact cosine similarity reranking.
 """
 
 import json
-import pickle
 import sqlite3
 import threading
 from datetime import date, datetime
@@ -21,7 +20,9 @@ from sqlitesearch.connection import (
     fetch_ids_by_key,
     is_remote_url,
     max_sql_vars,
+    normalize_id_value,
 )
+from sqlitesearch.serde import META_FORMAT_VERSION, dumps_json, loads_json
 from sqlitesearch.operators import OPERATORS, is_range_filter
 from sqlitesearch.vector.base import VectorMode
 from sqlitesearch.vector.strategy_lsh import LSHStrategy
@@ -95,6 +96,16 @@ class VectorSearchIndex:
         self.replica_path = replica_path
         self._max_vars = max_sql_vars(backend)
         self._local = threading.local()
+        # Every connection this index opens (across threads), so close() can
+        # release worker-thread connections too (issue #29). Connections are
+        # thread-local, but this registry is shared and guarded by the lock.
+        self._all_conns: set[Any] = set()
+        self._conn_lock = threading.Lock()
+        # Serialises writes + in-memory cache mutation across threads of one
+        # process (issue #22). Cross-process writers are caught by the HNSW
+        # generation guard; this covers the thread-local-connection + shared
+        # strategy/cache race within a single VectorSearchIndex.
+        self._write_lock = threading.RLock()
 
         # Expose LSH params as attributes for backward compatibility with tests
         self.n_tables = n_tables
@@ -111,8 +122,10 @@ class VectorSearchIndex:
         self._filter_cache: dict[tuple, dict[str, Any]] = {}
         self._filter_cache_max_entries = 16
 
-        # Add id_field to keyword_fields if provided and not already there
-        if self.id_field and self.id_field not in self.keyword_fields:
+        # Add id_field to keyword_fields if provided and not already there. Skip
+        # the built-in "id" rowid column: it's already the PK, so adding a TEXT
+        # column named "id" would clash with it ("duplicate column name").
+        if self.id_field and self.id_field != "id" and self.id_field not in self.keyword_fields:
             self.keyword_fields.append(self.id_field)
 
         # Create strategy
@@ -153,16 +166,20 @@ class VectorSearchIndex:
         self._cache_vectors_in_memory = not getattr(self._strategy, "use_sqlite_rerank", False)
 
         self._init_db()
+        self._validate_schema_compat()
 
     def _get_conn(self) -> sqlite3.Connection:
         """Get thread-local database connection."""
         if not hasattr(self._local, "conn"):
-            self._local.conn = connect(
+            conn = connect(
                 self.db_path,
                 backend=self.backend,
                 auth_token=self.auth_token,
                 replica_path=self.replica_path,
             )
+            self._local.conn = conn
+            with self._conn_lock:
+                self._all_conns.add(conn)
         return self._local.conn
 
     def _init_db(self) -> None:
@@ -213,6 +230,69 @@ class VectorSearchIndex:
 
         conn.commit()
 
+    # --- Schema persistence / reopen validation (issue #28) ---
+
+    _SCHEMA_KEY = "schema:vector"
+
+    def _schema_record(self) -> dict[str, Any]:
+        return {
+            "kind": "vector",
+            "mode": self._mode.value,
+            "keyword_fields": list(self.keyword_fields),
+            "numeric_fields": list(self.numeric_fields),
+            "date_fields": list(self.date_fields),
+            "id_field": self.id_field,
+            "format_version": META_FORMAT_VERSION,
+        }
+
+    def _read_persisted_schema(self) -> dict[str, Any] | None:
+        try:
+            cursor = self._get_conn().cursor()
+            cursor.execute("SELECT value FROM metadata WHERE key = ?", (self._SCHEMA_KEY,))
+            row = cursor.fetchone()
+        except Exception:
+            # metadata may be unreadable on a libsql embedded replica whose local
+            # snapshot hasn't pulled the table yet: writes forward to the primary
+            # but reads serve the pre-sync local copy, so the table looks missing.
+            # Treat any read failure as "no persisted schema" so reopen/validation
+            # is a no-op rather than a hard error at construction (issue #28).
+            return None
+        if not row:
+            return None
+        try:
+            rec = loads_json(row["value"])
+        except ValueError:
+            return None
+        return rec if isinstance(rec, dict) else None
+
+    def _write_schema(self, cursor: sqlite3.Cursor) -> None:
+        cursor.execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
+            (self._SCHEMA_KEY, dumps_json(self._schema_record())),
+        )
+
+    def _validate_schema_compat(self) -> None:
+        """On reopen, refuse constructor args incompatible with the on-disk index.
+
+        Mode/field/id_field drift used to fail later with a confusing
+        ``no such column`` or silently return nothing (issue #28). Hyperparameters
+        that are safe to adopt (LSH n_tables/hash_size, HNSW m/ef_construction,
+        dimension) are restored from disk and are not validated here.
+        """
+        rec = self._read_persisted_schema()
+        if not rec:
+            return  # fresh file; schema is written on first fit
+        want = self._schema_record()
+        # mode and the field/id layout must match exactly.
+        for key in ("mode", "keyword_fields", "numeric_fields", "date_fields", "id_field"):
+            if rec.get(key) != want[key]:
+                raise ValueError(
+                    f"Cannot reopen vector index: constructor {key!r}={want[key]!r} "
+                    f"does not match the persisted index ({rec.get(key)!r}). The "
+                    "index was built with different settings; clear() and re-fit, "
+                    "or reopen with the original constructor arguments."
+                )
+
     def count(self, filter_dict: dict[str, Any] | None = None) -> int:
         """Return the number of documents in the index.
 
@@ -223,7 +303,9 @@ class VectorSearchIndex:
         cursor = conn.cursor()
         if filter_dict:
             return self._count_filtered(cursor, filter_dict)
-        cursor.execute("SELECT COUNT(*) as count FROM docs")
+        # Scope to vector-bearing rows so a shared/hybrid file (issue #2) does
+        # not report the union of text-only and vector rows (issue #29).
+        cursor.execute("SELECT COUNT(*) as count FROM docs WHERE vector_hash IS NOT NULL")
         row = cursor.fetchone()
         return row["count"]
 
@@ -285,6 +367,26 @@ class VectorSearchIndex:
                 f"number of payload documents ({len(payload)})"
             )
 
+        # Validate id_field presence up front (issue #23): a doc missing the id
+        # field used to insert a NULL-id orphan and then KeyError partway through,
+        # leaving half-written state for the next commit to pick up.
+        if self.id_field and self.id_field != "id":
+            missing = [i for i, d in enumerate(payload) if d.get(self.id_field) is None]
+            if missing:
+                raise ValueError(
+                    f"payload document(s) at index {missing[:5]} are missing the "
+                    f"id_field {self.id_field!r}; cannot index."
+                )
+
+        with self._write_lock:
+            return self._add_vectors_locked(vectors, payload, is_fit)
+
+    def _add_vectors_locked(
+        self,
+        vectors: np.ndarray,
+        payload: list[dict[str, Any]],
+        is_fit: bool,
+    ) -> "VectorSearchIndex":
         # On a cold reopen of a NON-empty index, the in-memory state (dimension,
         # strategy params, and for caching modes the vector cache) is empty even
         # though the index on disk is not. Load the persisted state before the
@@ -300,6 +402,17 @@ class VectorSearchIndex:
             if self._cache_vectors_in_memory:
                 self._load_vector_cache()
 
+        # Dimension validation (issue #23): reject a wrong-dim vector before any
+        # SQL runs. Previously the bad row was INSERTed first and the strategy
+        # crashed on a matmul, leaving the poison row in an open transaction that
+        # the next successful add() would commit -- permanently bricking the
+        # index.
+        if self._dimension is not None and vectors.shape[1] != self._dimension:
+            raise ValueError(
+                f"Vector dimension {vectors.shape[1]} does not match index "
+                f"dimension {self._dimension}"
+            )
+
         # Initialize dimension + strategy params if first time (genuinely empty index)
         if self._dimension is None:
             self._dimension = vectors.shape[1]
@@ -310,9 +423,10 @@ class VectorSearchIndex:
             cursor = conn.cursor()
             cursor.execute(
                 "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
-                ("dimension", pickle.dumps(self._dimension)),
+                ("dimension", dumps_json(self._dimension)),
             )
             self._strategy.save_params(cursor)
+            self._write_schema(cursor)
             conn.commit()
 
         conn = self._get_conn()
@@ -339,6 +453,14 @@ class VectorSearchIndex:
             vector_bytes = vector.tobytes()
 
             keyword_vals = [doc.get(field) for field in self.keyword_fields]
+            # Canonicalise the id column value (issue #29): under TEXT affinity
+            # an int 1 and a float 1.0 would otherwise store as "1" vs "1.0" --
+            # two distinct rows for one logical id, so a later upsert duplicates
+            # instead of updating. Storing the canonical form keeps them merged.
+            if self.id_field and self.id_field in self.keyword_fields:
+                idx = self.keyword_fields.index(self.id_field)
+                if keyword_vals[idx] is not None:
+                    keyword_vals[idx] = normalize_id_value(keyword_vals[idx])
             numeric_vals = [doc.get(field) for field in self.numeric_fields]
             date_vals = []
             for field in self.date_fields:
@@ -350,36 +472,58 @@ class VectorSearchIndex:
 
             doc_rows.append([doc_json, vector_bytes] + keyword_vals + numeric_vals + date_vals)
 
-        # Insert docs and collect IDs. bulk_insert_returning_ids collapses the
-        # inserts into chunked multi-row statements, which matters for the
-        # libsql/Turso backend where each statement is a network round-trip
-        # (issue #3) -- the old per-row loop was one round-trip per document.
+        # Existing vector nodes for the incoming id_field values (issue #21): an
+        # upsert-by-id on an id that already has a vector must update that node
+        # in place rather than appending a duplicate, which would otherwise
+        # desync node count from vector rows and brick every search after reopen.
+        existing_ids: set[int] = set()
         if self.id_field and self.id_field != "id":
-            # Shared/hybrid file (#2): upsert by the user id so we reuse rows a
-            # TextSearchIndex may already have written, filling vector_hash,
-            # rather than duplicating them.
-            id_col = f'"{self.id_field}"'
-            bulk_upsert(
-                cursor, "docs", all_cols, doc_rows, id_col, all_cols, max_vars=self._max_vars
-            )
-            key_vals = [doc.get(self.id_field) for doc in payload]
-            id_map = fetch_ids_by_key(cursor, "docs", id_col, key_vals, max_vars=self._max_vars)
-            doc_ids = [id_map[str(v)] for v in key_vals]
-        else:
-            doc_ids = bulk_insert_returning_ids(
-                cursor, "docs", all_cols, doc_rows, max_vars=self._max_vars
-            )
+            existing_ids = self._existing_vector_rowids(cursor, payload)
 
-        # Build strategy index
-        if is_fit:
-            self._strategy.build_index(cursor, vectors, doc_ids)
-        else:
-            self._strategy.add_to_index(cursor, vectors, doc_ids)
+        try:
+            # Insert docs and collect IDs. bulk_insert_returning_ids collapses
+            # the inserts into chunked multi-row statements, which matters for
+            # the libsql/Turso backend where each statement is a network
+            # round-trip (issue #3) -- the old per-row loop was one round-trip
+            # per document.
+            if self.id_field and self.id_field != "id":
+                # Shared/hybrid file (#2): upsert by the user id so we reuse rows
+                # a TextSearchIndex may already have written, filling
+                # vector_hash, rather than duplicating them.
+                id_col = f'"{self.id_field}"'
+                bulk_upsert(
+                    cursor, "docs", all_cols, doc_rows, id_col, all_cols, max_vars=self._max_vars
+                )
+                key_vals = [doc.get(self.id_field) for doc in payload]
+                id_map = fetch_ids_by_key(cursor, "docs", id_col, key_vals, max_vars=self._max_vars)
+                doc_ids = [id_map[normalize_id_value(v)] for v in key_vals]
+            else:
+                doc_ids = bulk_insert_returning_ids(
+                    cursor, "docs", all_cols, doc_rows, max_vars=self._max_vars
+                )
+
+            # Build strategy index
+            if is_fit:
+                self._strategy.build_index(cursor, vectors, doc_ids)
+            else:
+                self._strategy.add_to_index(
+                    cursor, vectors, doc_ids, existing_ids=existing_ids
+                )
+        except Exception:
+            # Roll back any partial writes so a failed ingest never leaves
+            # half-committed state for a later commit to pick up (issue #23).
+            conn.rollback()
+            # The in-memory graph may have been partially mutated before the
+            # strategy raised; force a reload from the rolled-back disk state.
+            if hasattr(self._strategy, "_graph_loaded"):
+                self._strategy._graph_loaded = False
+            raise
 
         conn.commit()
 
         if self._cache_vectors_in_memory:
-            # Update in-memory vector cache
+            # Update in-memory vector cache. Existing ids (updates) are refreshed
+            # in place so the cache row count tracks the vector row count (#21).
             new_norms = np.linalg.norm(vectors, axis=1).astype(np.float32)
             new_norms = np.where(new_norms == 0, 1.0, new_norms)
             new_docs = []
@@ -395,38 +539,102 @@ class VectorSearchIndex:
                 self._cached_docs = new_docs
                 self._id_to_cache_idx = {did: i for i, did in enumerate(doc_ids)}
             else:
-                offset = len(self._cached_doc_ids)
-                self._cached_vectors = np.vstack([self._cached_vectors, vectors])
-                self._cached_vector_norms = np.concatenate([
-                    self._cached_vector_norms,
-                    new_norms,
-                ])
-                self._cached_doc_ids.extend(doc_ids)
-                self._cached_docs.extend(new_docs)
+                append_idx: list[int] = []
                 for i, did in enumerate(doc_ids):
-                    self._id_to_cache_idx[did] = offset + i
+                    cache_idx = self._id_to_cache_idx.get(did) if self._id_to_cache_idx else None
+                    if cache_idx is not None:
+                        self._cached_vectors[cache_idx] = vectors[i]
+                        self._cached_vector_norms[cache_idx] = new_norms[i]
+                        self._cached_docs[cache_idx] = new_docs[i]
+                    else:
+                        append_idx.append(i)
+                if append_idx:
+                    ap_vecs = vectors[append_idx]
+                    ap_norms = new_norms[append_idx]
+                    ap_ids = [doc_ids[i] for i in append_idx]
+                    ap_docs = [new_docs[i] for i in append_idx]
+                    offset = len(self._cached_doc_ids)
+                    self._cached_vectors = np.vstack([self._cached_vectors, ap_vecs])
+                    self._cached_vector_norms = np.concatenate([
+                        self._cached_vector_norms,
+                        ap_norms,
+                    ])
+                    self._cached_doc_ids.extend(ap_ids)
+                    self._cached_docs.extend(ap_docs)
+                    for j, did in enumerate(ap_ids):
+                        self._id_to_cache_idx[did] = offset + j
 
         self._filter_cache.clear()
         return self
 
+    def _existing_vector_rowids(self, cursor: sqlite3.Cursor, payload: list[dict[str, Any]]) -> set[int]:
+        """Rowids of incoming id_field values that already carry a vector.
+
+        Used to route an upsert-by-id through the strategies' update path
+        instead of appending a duplicate node/bucket (issue #21). Text-only
+        shared rows (NULL vector_hash) are excluded -- they are new vector nodes.
+        """
+        keys = [
+            normalize_id_value(v) if v is not None else v
+            for v in (doc.get(self.id_field) for doc in payload)
+        ]
+        id_col = f'"{self.id_field}"'
+        ids: set[int] = set()
+        for i in range(0, len(keys), self._max_vars):
+            chunk = keys[i : i + self._max_vars]
+            ph = ",".join(["?"] * len(chunk))
+            cursor.execute(
+                f"SELECT id FROM docs WHERE {id_col} IN ({ph}) AND vector_hash IS NOT NULL",
+                chunk,
+            )
+            ids.update(row["id"] for row in cursor.fetchall())
+        return ids
+
+
     def clear(self) -> "VectorSearchIndex":
-        """Clear all documents from the index."""
+        """Clear all *vector* data from the index.
+
+        In a shared/hybrid file (a TextSearchIndex on the same db_path), this
+        removes only the vector side: rows shared with the text index keep their
+        row but lose ``vector_hash`` (so text search still finds them), while
+        rows that exist only for the vector index are deleted (issue #19).
+        Vector-owned metadata is dropped; the text schema record is preserved.
+        """
         conn = self._get_conn()
         cursor = conn.cursor()
+        with self._write_lock:
+            has_fts = cursor.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='docs_fts'"
+            ).fetchone() is not None
+            if has_fts:
+                # Shared rows (also indexed by FTS): keep the row, drop the vector.
+                cursor.execute(
+                    "UPDATE docs SET vector_hash = NULL "
+                    "WHERE vector_hash IS NOT NULL "
+                    "AND id IN (SELECT docid FROM docs_fts)"
+                )
+            # Remaining vector-bearing rows are vector-only: remove them.
+            cursor.execute("DELETE FROM docs WHERE vector_hash IS NOT NULL")
 
-        cursor.execute("DELETE FROM docs")
-        cursor.execute("DELETE FROM metadata")
-        self._strategy.clear_index(cursor)
+            # Strategy tables (lsh_buckets / ivf_* / hnsw_*).
+            self._strategy.clear_index(cursor)
 
-        self._dimension = None
-        self._cached_vectors = None
-        self._cached_vector_norms = None
-        self._cached_doc_ids = None
-        self._cached_docs = None
-        self._id_to_cache_idx = None
-        self._filter_cache.clear()
+            # Vector-owned metadata. Leave any text schema record intact.
+            cursor.execute("DELETE FROM metadata WHERE key IN ('dimension', ?)", (self._SCHEMA_KEY,))
+            cursor.execute(
+                "DELETE FROM metadata WHERE key LIKE 'lsh_%' "
+                "OR key LIKE 'ivf_%' OR key = 'random_vectors'"
+            )
 
-        conn.commit()
+            self._dimension = None
+            self._cached_vectors = None
+            self._cached_vector_norms = None
+            self._cached_doc_ids = None
+            self._cached_docs = None
+            self._id_to_cache_idx = None
+            self._filter_cache.clear()
+
+            conn.commit()
         return self
 
     def search(
@@ -451,6 +659,18 @@ class VectorSearchIndex:
 
         query_vector = np.asarray(query_vector, dtype=np.float32).flatten()
 
+        with self._write_lock:
+            # Serialise against concurrent add()/clear() in the same process so a
+            # read never observes the cache arrays mid-resize (issue #22).
+            return self._search_locked(query_vector, filter_dict, num_results, output_ids)
+
+    def _search_locked(
+        self,
+        query_vector: np.ndarray,
+        filter_dict: dict[str, Any],
+        num_results: int,
+        output_ids: bool,
+    ) -> list[dict[str, Any]]:
         if self._dimension is None:
             self._load_metadata()
 
@@ -653,8 +873,16 @@ class VectorSearchIndex:
                 if not values:
                     # Empty list matches nothing.
                     return (None, [])
+                # Canonicalise id_field values so an int/float mix still matches
+                # the canonical form stored at insert time (issue #29).
+                if field == self.id_field:
+                    values = [normalize_id_value(v) if v is not None else v for v in values]
                 ph = ", ".join("?" for _ in values)
                 return (f'"{field}" IN ({ph})', values)
+            # The id column stores the canonical form (issue #29); normalise the
+            # scalar probe so an int 1 matches a value originally inserted as 1.0.
+            if field == self.id_field:
+                value = normalize_id_value(value)
             return (f'"{field}" = ?', [value])
 
         if field in self.numeric_fields:
@@ -934,21 +1162,24 @@ class VectorSearchIndex:
         if cache_indices is None:
             # No-cache path: the rerank only read vectors, so fetch doc_json for
             # the (<=num_results) winners in one query that preserves order.
-            top_ids = [doc_ids_fb[idx] for idx in top_indices if similarities[idx] > 0]
+            # No score>0 cutoff (issue #29): a query can legitimately have its
+            # true nearest neighbour at slightly negative cosine similarity.
+            top_ids = [doc_ids_fb[idx] for idx in top_indices]
             return self._fetch_docs_by_ids(cursor, top_ids, output_ids)
 
         results = []
         for idx in top_indices:
-            score = float(similarities[idx])
-            if score > 0:
-                ci = cache_indices[idx]
-                doc = self._cached_docs[ci].copy()
-                doc_id = self._cached_doc_ids[ci]
+            # Keep the top ``num_results`` by similarity regardless of sign: the
+            # old ``score > 0`` filter could return fewer (or zero) results even
+            # when valid neighbours existed (issue #29).
+            ci = cache_indices[idx]
+            doc = self._cached_docs[ci].copy()
+            doc_id = self._cached_doc_ids[ci]
 
-                if output_ids:
-                    result_id = doc.get(self.id_field, doc_id) if self.id_field else doc_id
-                    doc = {**doc, "_id": result_id}
-                results.append(doc)
+            if output_ids:
+                result_id = doc.get(self.id_field, doc_id) if self.id_field else doc_id
+                doc = {**doc, "_id": result_id}
+            results.append(doc)
 
         return results
 
@@ -1011,14 +1242,36 @@ class VectorSearchIndex:
         self._sync_vectors_to_strategy()
 
     def _sync_vectors_to_strategy(self) -> None:
-        """Give the strategy a reference to the vector cache if it needs one."""
-        if hasattr(self._strategy, "_vectors") and self._cached_vectors is not None:
-            from sqlitesearch.vector.strategy_hnsw import HNSWStrategy
+        """Give the strategy a reference to the vector cache if it needs one.
 
-            if isinstance(self._strategy, HNSWStrategy):
-                self._strategy._vectors = HNSWStrategy._normalize(self._cached_vectors)
-                self._strategy._doc_ids = self._cached_doc_ids
-                self._strategy._id_to_idx = self._id_to_cache_idx
+        For HNSW the nav vectors must be arranged in the graph's *build order*
+        (``_doc_ids``, persisted -- issue #20): node ``i`` walks ``_vectors[i]``
+        and resolves to ``_doc_ids[i]``. The cache itself is in id order (fine
+        for the exact rerank), so we rearrange into build order here using the
+        persisted doc_id list. Reordering fixes the silent recall collapse that
+        happened whenever fit order differed from ``ORDER BY id``.
+        """
+        from sqlitesearch.vector.strategy_hnsw import HNSWStrategy
+
+        if not (hasattr(self._strategy, "_vectors") and self._cached_vectors is not None):
+            return
+        if not isinstance(self._strategy, HNSWStrategy):
+            return
+
+        build_doc_ids = self._strategy._doc_ids
+        if build_doc_ids and self._id_to_cache_idx is not None:
+            # Map each build-order node to its cache row, then reorder.
+            rows = [self._id_to_cache_idx[did] for did in build_doc_ids if did in self._id_to_cache_idx]
+            if len(rows) == len(build_doc_ids):
+                arr = np.asarray(rows, dtype=np.intp)
+                self._strategy._vectors = HNSWStrategy._normalize(self._cached_vectors[arr])
+                self._strategy._id_to_idx = {did: i for i, did in enumerate(build_doc_ids)}
+                return
+        # Fallback (no persisted build order, or it doesn't line up with the
+        # cache): keep the cache's id order, matching the old behaviour.
+        self._strategy._vectors = HNSWStrategy._normalize(self._cached_vectors)
+        self._strategy._doc_ids = self._cached_doc_ids
+        self._strategy._id_to_idx = self._id_to_cache_idx
 
     def _load_metadata(self) -> None:
         conn = self._get_conn()
@@ -1027,7 +1280,7 @@ class VectorSearchIndex:
         cursor.execute("SELECT value FROM metadata WHERE key = 'dimension'")
         row = cursor.fetchone()
         if row:
-            self._dimension = pickle.loads(row["value"])
+            self._dimension = loads_json(row["value"])
 
         self._strategy.load_params(cursor)
 
@@ -1053,12 +1306,24 @@ class VectorSearchIndex:
         return doc
 
     def close(self) -> None:
-        """Close the database connection."""
+        """Close the database connections.
+
+        Connections are thread-local, so this closes every connection the index
+        has opened across all threads (issue #29), not just the calling thread's.
+        """
         close_strategy = getattr(self._strategy, "close", None)
         if close_strategy is not None:
             close_strategy()
+        with self._conn_lock:
+            conns = list(self._all_conns)
+            self._all_conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
         if hasattr(self._local, "conn"):
-            self._local.conn.close()
+            # The calling thread's conn was in the set above; drop the handle.
             delattr(self._local, "conn")
 
     def __enter__(self) -> "VectorSearchIndex":

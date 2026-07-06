@@ -5,12 +5,12 @@ Clusters vectors using k-means, then at query time searches only the nearest clu
 """
 
 import math
-import pickle
 import sqlite3
 
 import numpy as np
 
 from sqlitesearch.connection import _MAX_SQL_VARS, bulk_insert
+from sqlitesearch.serde import dumps_json, loads_json
 
 
 class IVFStrategy:
@@ -50,28 +50,35 @@ class IVFStrategy:
         )
 
     def save_params(self, cursor: sqlite3.Cursor) -> None:
+        # Centroids live in the ``ivf_centroids`` table as raw float32 bytes
+        # (written in build_index); only the scalar cluster count needs to go in
+        # metadata, and as JSON rather than pickle (issue #26).
         if self._centroids is not None:
             cursor.execute(
                 "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
-                ("ivf_centroids", pickle.dumps(self._centroids)),
-            )
-            cursor.execute(
-                "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
-                ("ivf_n_clusters", pickle.dumps(self.n_clusters)),
+                ("ivf_n_clusters", dumps_json(self.n_clusters)),
             )
 
     def load_params(self, cursor: sqlite3.Cursor) -> bool:
-        cursor.execute("SELECT value FROM metadata WHERE key = 'ivf_centroids'")
+        # Reconstruct centroids from the raw-bytes table instead of unpickling a
+        # metadata blob (issue #26).
+        cursor.execute("SELECT cluster_id, centroid FROM ivf_centroids ORDER BY cluster_id")
+        rows = cursor.fetchall()
+        if not rows:
+            return False
+        blobs = [row["centroid"] for row in rows]
+        dim = len(blobs[0]) // 4  # float32
+        self._centroids = np.frombuffer(b"".join(blobs), dtype=np.float32).reshape(
+            len(blobs), dim
+        )
+        self._dimension = dim
+        cursor.execute("SELECT value FROM metadata WHERE key = 'ivf_n_clusters'")
         row = cursor.fetchone()
         if row:
-            self._centroids = pickle.loads(row["value"])
-            self._dimension = self._centroids.shape[1]
-            cursor.execute("SELECT value FROM metadata WHERE key = 'ivf_n_clusters'")
-            row2 = cursor.fetchone()
-            if row2:
-                self.n_clusters = pickle.loads(row2["value"])
-            return True
-        return False
+            self.n_clusters = loads_json(row["value"])
+        else:
+            self.n_clusters = len(blobs)
+        return True
 
     def set_dimension(self, dimension: int) -> None:
         self._dimension = dimension
@@ -108,12 +115,29 @@ class IVFStrategy:
         # Save params
         self.save_params(cursor)
 
-    def add_to_index(self, cursor: sqlite3.Cursor, vectors: np.ndarray, doc_ids: list[int]) -> None:
+    def add_to_index(
+        self,
+        cursor: sqlite3.Cursor,
+        vectors: np.ndarray,
+        doc_ids: list[int],
+        *,
+        existing_ids: set[int] | None = None,
+    ) -> None:
         """Assign new vectors to nearest existing centroid."""
         if self._centroids is None:
             # First add — treat as build
             self.build_index(cursor, vectors, doc_ids)
             return
+
+        # Drop stale assignments for updated ids so the old cluster assignment
+        # doesn't linger alongside the new one (issue #21).
+        if existing_ids:
+            mv = getattr(self, "_max_vars", _MAX_SQL_VARS)
+            ids = list(existing_ids)
+            for i in range(0, len(ids), mv):
+                chunk = ids[i : i + mv]
+                ph = ",".join(["?"] * len(chunk))
+                cursor.execute(f"DELETE FROM ivf_assignments WHERE doc_id IN ({ph})", chunk)
 
         normed = self._normalize(vectors)
         assignments = self._assign(normed)

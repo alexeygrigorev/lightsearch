@@ -35,8 +35,20 @@ class SearchStrategy(Protocol):
         """Build the index from scratch (called during fit)."""
         ...
 
-    def add_to_index(self, cursor: sqlite3.Cursor, vectors: np.ndarray, doc_ids: list[int]) -> None:
-        """Add vectors to the existing index (called during add)."""
+    def add_to_index(
+        self,
+        cursor: sqlite3.Cursor,
+        vectors: np.ndarray,
+        doc_ids: list[int],
+        *,
+        existing_ids: set[int] | None = None,
+    ) -> None:
+        """Add vectors to the existing index (called during add).
+
+        ``existing_ids`` are doc ids already present (an upsert by ``id_field``):
+        strategies must remove or overwrite the old ANN entries for those ids so
+        they are not left as stale duplicates (issue #21).
+        """
         ...
 
     def find_candidates(

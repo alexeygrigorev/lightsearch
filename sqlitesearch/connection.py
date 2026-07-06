@@ -65,19 +65,53 @@ def is_remote_url(target: Any) -> bool:
     return target.split("://", 1)[0].lower() in _REMOTE_SCHEMES
 
 
+def _replica_base_dir() -> str:
+    """Per-user directory (mode 0o700) for embedded-replica files.
+
+    The system temp dir is world-writable, so a replica placed directly in
+    ``/tmp`` could be read or pre-created/tampered with by any local user --
+    data that lives behind a Turso auth token would end up world-readable
+    (issue #27). A per-user 0o700 directory keeps other users out.
+    """
+    tmp = tempfile.gettempdir()
+    if hasattr(os, "getuid"):
+        uid = os.getuid()
+    else:  # Windows: no getuid; fall back to the user env var.
+        uid = os.environ.get("USERNAME") or os.environ.get("USER") or "shared"
+    safe_uid = "".join(c if c.isalnum() else "-" for c in str(uid)).strip("-") or "shared"
+    base = os.path.join(tmp, f"sqlitesearch-{safe_uid}")
+    try:
+        os.makedirs(base, exist_ok=True)
+        os.chmod(base, 0o700)
+    except OSError:
+        # Couldn't create/chmod (read-only fs, etc.): fall back to the temp dir
+        # itself. The replica is still per-process (see default_replica_path),
+        # which is the cross-process-corruption guard.
+        return tmp
+    return base
+
+
 def default_replica_path(sync_url: str) -> str:
     """Pick an ephemeral local file to back an embedded replica of ``sync_url``.
 
-    The file lives in the system temp dir, so the caller never has to name,
-    create, or gitignore it. It is derived deterministically from the URL, so
-    every connection in a process reuses the same replica. On an ephemeral host
-    the temp file is gone after a restart and the replica simply re-syncs from
-    Turso on the next boot - which is what would happen on that disk anyway.
+    The file lives in a per-user, owner-only directory under the system temp
+    dir, so the caller never has to name, create, or gitignore it -- and no
+    other local user can read or tamper with it (issue #27).
+
+    The name is derived from the URL *and* the current pid. Same URL + same
+    process reuses one replica file (so the many connections one app opens
+    during its lifetime share a single local copy); a *different* process gets a
+    distinct file, because two processes syncing/writing the same local replica
+    is the multi-writer scenario embedded replicas are not designed for and
+    composes badly with the index-level last-writer-wins behaviour. To share or
+    persist a replica across processes, pass an explicit ``replica_path=``.
     """
     name = urlparse(sync_url).netloc or sync_url
     digest = hashlib.sha1(sync_url.encode()).hexdigest()[:8]
     safe = "".join(c if c.isalnum() else "-" for c in name)[:40].strip("-")
-    return os.path.join(tempfile.gettempdir(), f"sqlitesearch-{safe}-{digest}.db")
+    base = _replica_base_dir()
+    pid = os.getpid()
+    return os.path.join(base, f"sqlitesearch-{safe}-{digest}-{pid}.db")
 
 
 def resolve_remote_target(
@@ -195,21 +229,38 @@ def bulk_upsert(cursor, table: str, columns: list, rows: list, conflict_col: str
         )
 
 
-def fetch_ids_by_key(cursor, table: str, id_col: str, key_values: list, max_vars: int = _MAX_SQL_VARS) -> dict:
-    """Return ``{str(key_value): internal_id}`` for the given key column values.
+def normalize_id_value(value: Any) -> str:
+    """Canonical string form of an id value for the TEXT-affinity id column.
 
-    Keys are normalised to ``str`` because the id column has TEXT affinity, so
-    e.g. an integer id ``100`` is stored (and read back) as ``"100"``; callers
-    look up with ``str(value)`` to avoid an int/str mismatch.
+    The id column has TEXT affinity, so an integer ``1`` is stored as ``"1"`` but
+    a float ``1.0`` is stored as ``"1.0"`` -- two different rows for what the
+    caller meant as the same id, so an upsert silently duplicates instead of
+    updating (issue #29). Canonicalising integral floats to their int form makes
+    ``1`` and ``1.0`` map to the same key. Applied on both the write (the value
+    stored in the id column) and the lookup (``fetch_ids_by_key``) sides.
+    """
+    if isinstance(value, bool):
+        return str(value)  # bool is an int subclass; keep it distinct from 0/1
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def fetch_ids_by_key(cursor, table: str, id_col: str, key_values: list, max_vars: int = _MAX_SQL_VARS) -> dict:
+    """Return ``{canonical_key: internal_id}`` for the given key column values.
+
+    Keys are canonicalised with :func:`normalize_id_value` (issue #29) so the
+    caller looks up with ``normalize_id_value(value)`` and gets a match whether
+    the original id was an int or an integral float.
     """
     out: dict = {}
-    keys = list(key_values)
+    keys = [normalize_id_value(v) if v is not None else v for v in key_values]
     for i in range(0, len(keys), max_vars):
         chunk = keys[i : i + max_vars]
         ph = ",".join(["?"] * len(chunk))
         cursor.execute(f"SELECT id, {id_col} FROM {table} WHERE {id_col} IN ({ph})", chunk)
         for row in cursor.fetchall():
-            out[str(row[1])] = row[0]
+            out[normalize_id_value(row[1])] = row[0]
     return out
 
 
